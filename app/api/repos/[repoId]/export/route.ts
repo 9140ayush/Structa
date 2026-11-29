@@ -15,7 +15,7 @@ import { connectToDatabase } from "@/lib/mongodb";
 import { Repository } from "@/models/Repository";
 import { Module } from "@/models/Module";
 import { getOrCreateOrganization } from "@/lib/auth-sync";
-import { getOpenAIClient, AI_MODEL } from "@/lib/openai";
+import { generateText, DEFAULT_EXPORT_MAX_TOKENS } from "@/lib/ai/gemini";
 import mongoose from "mongoose";
 
 // ---------------------------------------------------------------------------
@@ -115,26 +115,11 @@ export async function GET(
       modules,
     );
 
-    const client = getOpenAIClient();
-
-    const controller = new AbortController();
-    const timeoutHandle = setTimeout(() => controller.abort(), 30_000);
-
     let markdown: string;
-    try {
-      const response = await client.chat.completions.create(
-        {
-          model: AI_MODEL,
-          messages: [{ role: "user", content: prompt }],
-          max_tokens: 2048,
-          temperature: 0.3,
-        },
-        { signal: controller.signal },
-      );
-      markdown = response.choices[0]?.message?.content?.trim() ?? "";
-    } finally {
-      clearTimeout(timeoutHandle);
-    }
+    markdown = await generateText(prompt, {
+      maxTokens: DEFAULT_EXPORT_MAX_TOKENS,
+      temperature: 0.3,
+    });
 
     if (!markdown) {
       return NextResponse.json(
