@@ -1,7 +1,7 @@
 /**
  * POST /api/chat
  *
- * Grounded repository chat endpoint with OpenAI streaming.
+ * Grounded repository chat endpoint using native Gemini streaming.
  * Supports both Workspace Mode (ObjectId) and Explorer Mode (canonicalKey).
  *
  * Rules.md §2: AI calls never from Client Components.
@@ -19,7 +19,12 @@ import { Module } from "@/models/Module";
 import { ChatSession } from "@/models/ChatSession";
 import { chatLimiter } from "@/lib/ratelimit";
 import { getOrCreateOrganization } from "@/lib/auth-sync";
-import { getOpenAIClient, AI_MODEL, CHAT_MAX_TOKENS } from "@/lib/openai";
+import {
+  streamChat,
+  GEMINI_MODEL,
+  DEFAULT_CHAT_MAX_TOKENS,
+  type ChatMessage as GeminiChatMessage,
+} from "@/lib/ai/gemini";
 import mongoose from "mongoose";
 
 // ---------------------------------------------------------------------------
@@ -44,7 +49,7 @@ const ChatRequestSchema = z.object({
     .array(
       z.object({
         role: z.enum(["user", "assistant"]),
-        content: z.string().min(1).max(4000),
+        content: z.string().min(1).max(6000),
       }),
     )
     .min(1, "At least one message is required")
@@ -54,6 +59,55 @@ const ChatRequestSchema = z.object({
   filePath: z.string().optional(),
   nodeContext: NodeContextSchema.optional(),
 });
+
+// ---------------------------------------------------------------------------
+// Intent Classification (lightweight, no extra AI call)
+// ---------------------------------------------------------------------------
+
+type IntentCategory =
+  | "REPOSITORY_SPECIFIC"
+  | "GENERAL_PROGRAMMING"
+  | "CROSS_REPOSITORY"
+  | "UNRELATED";
+
+const GENERAL_PROGRAMMING_PATTERNS = [
+  /\b(what is|explain|difference between|how does|define|example of)\b.*\b(polymorphism|inheritance|interface|abstract|closure|recursion|async|promise|callback|design pattern|solid|dry|rest|api|http|tcp|sql|nosql|docker|kubernetes|ci\/cd|git|algorithm|complexity|big.?o)\b/i,
+  /\bwhat is (a |an )?(class|function|variable|method|constructor|interface|enum|struct|type|generic|lambda)\b/i,
+];
+
+const UNRELATED_PATTERNS = [
+  /\b(weather|cricket|football|soccer|sport|match|score|temperature|rain|forecast)\b/i,
+  /\b(recipe|cook|food|restaurant|hotel|travel|flight|book a|write an email|compose)\b/i,
+  /\b(capital of|president of|prime minister|population of|country|continent)\b/i,
+  /\b(stock price|bitcoin|crypto|exchange rate|currency)\b/i,
+];
+
+const CROSS_REPO_PATTERNS = [
+  /\bin (my |the )?(structa|another|other|different|separate)\s+(project|repo|repository|app|application)\b/i,
+  /\b(structa|another project|other repo)\b.*\b(auth|code|implement|works?)\b/i,
+];
+
+function classifyIntent(lastUserMessage: string, repoName: string): IntentCategory {
+  const msg = lastUserMessage.toLowerCase();
+
+  for (const p of UNRELATED_PATTERNS) {
+    if (p.test(msg)) return "UNRELATED";
+  }
+
+  for (const p of CROSS_REPO_PATTERNS) {
+    if (p.test(msg)) {
+      // Only flag if the other repo name appears and doesn't match current repo
+      const lowerRepo = repoName.toLowerCase();
+      if (!msg.includes(lowerRepo)) return "CROSS_REPOSITORY";
+    }
+  }
+
+  for (const p of GENERAL_PROGRAMMING_PATTERNS) {
+    if (p.test(msg)) return "GENERAL_PROGRAMMING";
+  }
+
+  return "REPOSITORY_SPECIFIC";
+}
 
 // ---------------------------------------------------------------------------
 // Route Handler
@@ -121,6 +175,7 @@ export async function POST(req: NextRequest): Promise<Response> {
   let targetRepoObjectId: mongoose.Types.ObjectId;
   let repoName: string;
   let repoUrl: string;
+  let repoDescription = "";
   let groundingModules: Array<{
     path: string;
     summary: string;
@@ -143,14 +198,12 @@ export async function POST(req: NextRequest): Promise<Response> {
     targetRepoObjectId = cachedRepo._id as mongoose.Types.ObjectId;
     repoName = cachedRepo.name;
     repoUrl = cachedRepo.url;
+    repoDescription = cachedRepo.description ?? "";
 
-    // Retrieve grounding files from the cached graph
     const nodes = cachedRepo.graphPayload?.nodes || [];
     const fileNodes = nodes.filter((n) => n.kind === "file" && n.summary);
-
-    // Sort by complexity score to get key files
     fileNodes.sort((a, b) => (b.complexityScore || 0) - (a.complexityScore || 0));
-    const topFileNodes = fileNodes.slice(0, 30);
+    const topFileNodes = fileNodes.slice(0, 40);
 
     groundingModules = topFileNodes.map((n) => ({
       path: n.path,
@@ -163,7 +216,6 @@ export async function POST(req: NextRequest): Promise<Response> {
       pathToModuleId.set(n.path, n.id);
     });
   } else {
-    // Workspace Mode
     const dbOrg = await getOrCreateOrganization(orgId, userId!);
     const repo = await Repository.findOne({
       _id: new mongoose.Types.ObjectId(repoId),
@@ -180,18 +232,16 @@ export async function POST(req: NextRequest): Promise<Response> {
     targetRepoObjectId = repo._id as mongoose.Types.ObjectId;
     repoName = repo.name;
     repoUrl = repo.url;
+    repoDescription = (repo as unknown as Record<string, unknown>).description as string ?? "";
 
-    // Build context-aware module query
-    let moduleQuery: Record<string, unknown> = {
+    const baseQuery = {
       repoId: repo._id,
-      summaryStatus: "done",
-      type: "file",
+      summaryStatus: "done" as const,
+      type: "file" as const,
       summary: { $ne: "" },
     };
 
-    // Module-focused: narrow to a specific module by ID
     if (contextMode === "module" && moduleId && mongoose.Types.ObjectId.isValid(moduleId)) {
-      // Fetch target module + related modules
       const targetModule = await Module.findOne({
         _id: new mongoose.Types.ObjectId(moduleId),
         repoId: repo._id,
@@ -199,21 +249,23 @@ export async function POST(req: NextRequest): Promise<Response> {
         .select("path summary complexityScore loc")
         .lean();
 
-      const relatedModules = await Module.find(moduleQuery)
+      const relatedModules = await Module.find(baseQuery)
         .sort({ complexityScore: -1 })
-        .limit(20)
+        .limit(25)
         .select("path summary complexityScore loc")
         .lean();
 
       const combined = targetModule
         ? [
             targetModule as { path: string; summary: string; complexityScore: number; loc: number },
-            ...(relatedModules as Array<{
-              path: string;
-              summary: string;
-              complexityScore: number;
-              loc: number;
-            }>).filter((m) => m.path !== (targetModule as { path: string }).path),
+            ...(
+              relatedModules as Array<{
+                path: string;
+                summary: string;
+                complexityScore: number;
+                loc: number;
+              }>
+            ).filter((m) => m.path !== (targetModule as { path: string }).path),
           ]
         : (relatedModules as Array<{
             path: string;
@@ -229,41 +281,37 @@ export async function POST(req: NextRequest): Promise<Response> {
         loc: number;
       }>;
     } else if (contextMode === "file" && filePath) {
-      // File-focused: get the specific file + its neighbors
-      moduleQuery = { ...moduleQuery, path: { $regex: filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" } };
-      const fileModules = await Module.find(moduleQuery)
+      const safePattern = filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const fileModules = await Module.find({
+        ...baseQuery,
+        path: { $regex: safePattern, $options: "i" },
+      })
         .limit(5)
         .select("path summary complexityScore loc")
         .lean();
 
-      const remaining = await Module.find({
-        repoId: repo._id,
-        summaryStatus: "done",
-        type: "file",
-        summary: { $ne: "" },
-      })
+      const remaining = await Module.find(baseQuery)
         .sort({ complexityScore: -1 })
-        .limit(25)
+        .limit(35)
         .select("path summary complexityScore loc")
         .lean();
 
       const filePathSet = new Set((fileModules as Array<{ path: string }>).map((m) => m.path));
-      const combined = [
+      groundingModules = [
         ...fileModules,
-        ...(remaining as Array<{ path: string; summary: string; complexityScore: number; loc: number }>).filter((m) => !filePathSet.has(m.path)),
-      ];
-
-      groundingModules = combined as Array<{
-        path: string;
-        summary: string;
-        complexityScore: number;
-        loc: number;
-      }>;
+        ...(
+          remaining as Array<{
+            path: string;
+            summary: string;
+            complexityScore: number;
+            loc: number;
+          }>
+        ).filter((m) => !filePathSet.has(m.path)),
+      ] as Array<{ path: string; summary: string; complexityScore: number; loc: number }>;
     } else {
-      // Repository-wide (default)
-      const modules = await Module.find(moduleQuery)
+      const modules = await Module.find(baseQuery)
         .sort({ complexityScore: -1 })
-        .limit(40)
+        .limit(50)
         .select("path summary complexityScore loc")
         .lean();
 
@@ -282,67 +330,84 @@ export async function POST(req: NextRequest): Promise<Response> {
   }
 
   // ------------------------------------------------------------------
-  // 4. Build grounded system prompt
+  // 4. Intent classification
+  // ------------------------------------------------------------------
+  const lastUserMsg = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  const intent = classifyIntent(lastUserMsg, repoName);
+
+  // ------------------------------------------------------------------
+  // 5. Build system prompt
   // ------------------------------------------------------------------
   const systemPrompt = buildSystemPrompt(
     repoName,
     repoUrl,
+    repoDescription,
     groundingModules,
+    intent,
     contextMode,
     nodeContext,
   );
 
   // ------------------------------------------------------------------
-  // 5. Stream response via OpenAI SDK
+  // 6. Build Gemini message history
+  //    Map "assistant" → "model" for Gemini's expected role names
   // ------------------------------------------------------------------
-  const client = getOpenAIClient();
+  const geminiMessages: GeminiChatMessage[] = messages.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    content: m.content,
+  }));
 
-  const openaiMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
-    { role: "system", content: systemPrompt },
-    ...messages.map((m) => ({ role: m.role as "user" | "assistant", content: m.content })),
-  ];
+  // ------------------------------------------------------------------
+  // 7. Stream response via native Gemini streaming
+  // ------------------------------------------------------------------
+  const model = process.env.GEMINI_MODEL ?? GEMINI_MODEL;
 
-  const stream = new ReadableStream({
+  // Buffer to collect full text for persistence
+  let fullText = "";
+  const pathToModuleIdSnapshot = new Map(pathToModuleId);
+
+  const geminiStream = streamChat(geminiMessages, {
+    model,
+    maxTokens: DEFAULT_CHAT_MAX_TOKENS,
+    temperature: 0.3,
+    systemPrompt,
+  });
+
+  // Wrap the Gemini stream so we can intercept chunks for persistence
+  const encoder = new TextEncoder();
+  const captureStream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      let fullText = "";
+      const reader = geminiStream.getReader();
+      const decoder = new TextDecoder();
+
       try {
-        const aiStream = await client.chat.completions.create({
-          model: AI_MODEL,
-          messages: openaiMessages,
-          max_tokens: CHAT_MAX_TOKENS,
-          temperature: 0.3,
-          stream: true,
-        });
-
-        for await (const chunk of aiStream) {
-          const delta = chunk.choices[0]?.delta?.content ?? "";
-          if (delta) {
-            fullText += delta;
-            controller.enqueue(new TextEncoder().encode(delta));
-          }
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          fullText += chunk;
+          controller.enqueue(encoder.encode(chunk));
         }
-
         controller.close();
 
-        // Only persist chat session if the user is authenticated
-        if (userId) {
-          void persistChatSession(targetRepoObjectId, userId, messages, fullText, pathToModuleId);
+        // Persist after stream completes (non-blocking)
+        if (userId && targetRepoObjectId) {
+          void persistChatSession(
+            targetRepoObjectId,
+            userId,
+            messages,
+            fullText,
+            pathToModuleIdSnapshot,
+          );
         }
-      } catch (err: unknown) {
-        console.error("[chat] Stream error:", err);
-        const errMsg = err instanceof Error ? err.message : "AI service error";
-        // Send error as text before closing so the client sees it
-        controller.enqueue(
-          new TextEncoder().encode(
-            `\n\n⚠️ ${errMsg.includes("401") ? "AI authentication error — check API key configuration." : errMsg.includes("429") ? "AI usage limit reached. Please try again later." : errMsg.includes("quota") ? "AI quota exceeded. Please try again later." : "AI service temporarily unavailable. Please retry."}`,
-          ),
-        );
+      } catch (err) {
+        console.error("[chat] Stream capture error:", err);
         controller.close();
       }
     },
   });
 
-  return new Response(stream, {
+  return new Response(captureStream, {
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
       "X-Content-Type-Options": "nosniff",
@@ -400,10 +465,14 @@ async function persistChatSession(
   }
 }
 
+type ModuleGrounding = { path: string; summary: string; complexityScore: number; loc: number };
+
 function buildSystemPrompt(
   repoName: string,
   repoUrl: string,
-  modules: Array<{ path: string; summary: string; complexityScore: number; loc: number }>,
+  repoDescription: string,
+  modules: ModuleGrounding[],
+  intent: IntentCategory,
   contextMode: "repository" | "module" | "file" = "repository",
   nodeContext?: {
     nodeId: string;
@@ -417,6 +486,12 @@ function buildSystemPrompt(
     complexityScore?: number;
   },
 ): string {
+  // ---- Node context (3D graph selected node) ----
+  const nodeSection = nodeContext
+    ? `\n## Currently Selected Module\nThe user has selected this specific module in the 3D dependency graph:\n- **File:** \`${nodeContext.nodePath}\`\n- **Type:** ${nodeContext.nodeKind}\n- **Complexity:** ${nodeContext.complexityScore ?? "N/A"}/10\n- **Lines of Code:** ${nodeContext.loc ?? "N/A"}\n- **Imports:** ${nodeContext.importsCount ?? "N/A"} modules\n- **Imported by:** ${nodeContext.importedByCount ?? "N/A"} modules${nodeContext.nodeSummary ? `\n- **Summary:** ${nodeContext.nodeSummary}` : ""}\n\nFocus your response on this module unless the user asks about something else.\n`
+    : "";
+
+  // ---- Module context ----
   const moduleContext =
     modules.length > 0
       ? modules
@@ -425,14 +500,8 @@ function buildSystemPrompt(
               `### ${m.path}\nComplexity: ${m.complexityScore}/10 | LOC: ${m.loc}\nSummary: ${m.summary}`,
           )
           .join("\n\n")
-      : "No module summaries are available yet. Ask the user to trigger a sync first.";
+      : "No module summaries available yet. The user should run a sync to generate them.";
 
-  // Build node context section if provided (3D Graph "Ask Codebase")
-  const nodeSection = nodeContext
-    ? `\n## Currently Selected Node in 3D Graph\nThe user is currently viewing this module in the 3D dependency graph:\n- **File:** \`${nodeContext.nodePath}\`\n- **Type:** ${nodeContext.nodeKind}\n- **Complexity:** ${nodeContext.complexityScore ?? "N/A"}/10\n- **Lines of Code:** ${nodeContext.loc ?? "N/A"}\n- **Imports:** ${nodeContext.importsCount ?? "N/A"} modules\n- **Imported by:** ${nodeContext.importedByCount ?? "N/A"} modules${nodeContext.nodeSummary ? `\n- **Summary:** ${nodeContext.nodeSummary}` : ""}\n\nWhen answering, prioritize information about this module unless the user asks about something else.\n`
-    : "";
-
-  // Context mode label for the prompt
   const modeLabel =
     contextMode === "module"
       ? "MODULE-FOCUSED"
@@ -440,31 +509,53 @@ function buildSystemPrompt(
         ? "FILE-FOCUSED"
         : "REPOSITORY-WIDE";
 
-  return `You are an expert software architect assistant helping developers understand the codebase of the repository "${repoName}" (${repoUrl}).
+  // ---- Intent-aware instructions ----
+  let intentInstructions = "";
+  if (intent === "GENERAL_PROGRAMMING") {
+    intentInstructions = `
+## Intent: General Programming Question
+The user is asking a general programming question not specific to this repository.
+Answer using your general programming knowledge. After your general answer, optionally add a brief note if you can relate the concept to the repository above (only if relevant and verifiable from the module data provided).
+Do NOT force a repository connection where there isn't one.`;
+  } else if (intent === "CROSS_REPOSITORY") {
+    intentInstructions = `
+## Intent: Cross-Repository Question
+The user may be asking about a different repository or project.
+Clarify that you can only answer questions about "${repoName}" in this session.
+Suggest they open the other repository in Structa to ask about it.`;
+  } else if (intent === "UNRELATED") {
+    intentInstructions = `
+## Intent: Off-Topic Question
+The user is asking something unrelated to software development or this repository.
+Respond briefly and helpfully:
+"I'm Structa's repository-focused AI assistant. I can help with your codebase, architecture, dependencies, debugging and programming questions. For unrelated tasks, please use a dedicated assistant."
+You may still provide a concise factual answer for simple general knowledge questions if appropriate.`;
+  } else {
+    intentInstructions = `
+## Intent: Repository-Specific Question
+Ground your answer in the actual module data provided below.
+Never invent file names, functions, APIs or dependencies that do not appear in the module list.
+If the information is not in the module data, say clearly: "I couldn't find sufficient information in the currently indexed repository to verify this."
+Do not mix context from other repositories or sessions.`;
+  }
 
-You are operating in ${modeLabel} context mode.
+  return `You are Structa's AI assistant — an expert software architect helping developers understand codebases.
 
-You MUST ground ALL answers in the actual module data provided below. Do not invent information about the codebase.
-If you reference a specific file, always include its path in backticks, for example: \`src/lib/auth.ts\`
-When citing a file that appears in the module list below, wrap the path like this: [[path:src/lib/auth.ts]] — this makes it clickable.
-If a question cannot be answered from the module data, say so clearly. Do not guess or make up module names.
+You are currently analyzing the repository: **"${repoName}"** (${repoUrl})${repoDescription ? `\nDescription: ${repoDescription}` : ""}
 
-This is NOT a general-purpose chatbot. You only answer questions about this specific repository.
+You are operating in **${modeLabel}** context mode.
+${intentInstructions}
 ${nodeSection}
-## Repository Modules (${modules.length} most significant files)
+## Formatting Guidelines
+- Use Markdown for all responses: headings, bullet points, numbered steps, bold for key terms
+- For code snippets, use fenced code blocks with the correct language tag
+- When referencing a file from the module list, wrap the path: **[[path:src/lib/auth.ts]]** — this makes it clickable in the UI
+- For simple questions, give a focused direct answer. For complex questions, structure your response with sections.
+- Response length should match question complexity. Never give a one-line answer to a detailed architecture question.
 
-${moduleContext}
+## Repository Modules (${modules.length} indexed files, sorted by complexity)
 
-## Instructions
-- Answer in detail — provide thorough, technically accurate responses with concrete examples from the codebase
-- Always cite specific files when making architectural claims using [[path:filename]] syntax
-- Explain the "why" behind architectural decisions when possible
-- For beginner-level questions, explain concepts clearly without assuming deep expertise
-- For technical questions, go deep on implementation details, patterns, and trade-offs
-- Use [[path:filename]] syntax for files that appear in the module list above
-- If summaries are missing, tell the user to run a sync first
-- Never answer questions unrelated to this codebase
-- When asked about architecture, provide a comprehensive overview covering: main modules, data flow, design patterns, and key dependencies`;
+${moduleContext}`;
 }
 
 function extractCitedPaths(text: string, pathToModuleId: Map<string, string>): string[] {

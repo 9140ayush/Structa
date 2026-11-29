@@ -1,41 +1,38 @@
 /**
- * lib/openai.ts — Server-only OpenAI client singleton.
+ * lib/openai.ts — Compatibility shim.
  *
- * Rules:
- * - Never import this from a Client Component.
- * - Never expose OPENAI_API_KEY to the browser.
- * - All AI calls route through Server Actions or Route Handlers.
+ * All AI calls now route through lib/ai/gemini.ts.
+ * This file preserves exports that callers still import so we avoid
+ * having to touch every route in one shot.
  *
- * Architecture.md §1: OpenAI API + Vercel AI SDK for summarization and chat.
- * Rules.md §2: AI calls are never made directly from a Client Component.
+ * IMPORTANT: getOpenAIClient() is kept for the export/chat routes that
+ * still call client.chat.completions.create().  Those routes will be
+ * updated to call lib/ai/gemini.ts directly.  For now the shim keeps
+ * them running by using the Gemini-compatible OpenAI SDK endpoint when
+ * GEMINI_API_KEY is set, or native OpenAI when OPENAI_API_KEY is set.
+ *
  * Rules.md §2: Secrets never reach the client bundle.
  */
 import OpenAI from "openai";
 
 // ---------------------------------------------------------------------------
-// Singleton: one client per server process
+// Singleton
 // ---------------------------------------------------------------------------
 
 let _openai: OpenAI | null = null;
 
 /**
- * Returns the shared OpenAI client.
- * Priority: OpenAI API key > Gemini (via OpenAI-compatible endpoint).
- * Throws a clear error at call time (not import time) if no key is configured.
+ * Returns an OpenAI-SDK client.
+ * Priority: GEMINI_API_KEY (via OpenAI-compat endpoint) → OPENAI_API_KEY.
+ * Used only by legacy callers (export route). New code uses lib/ai/gemini.ts.
  */
 export function getOpenAIClient(): OpenAI {
   if (_openai) return _openai;
 
-  const openAiKey = process.env.OPENAI_API_KEY?.trim();
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  const openAiKey = process.env.OPENAI_API_KEY?.trim();
 
-  // Prefer OpenAI when key is set (not a placeholder)
-  if (openAiKey && openAiKey.length > 10 && !openAiKey.includes("placeholder")) {
-    _openai = new OpenAI({ apiKey: openAiKey });
-    return _openai;
-  }
-
-  // Fall back to Gemini via OpenAI-compatible endpoint
+  // Prefer Gemini (free tier) via OpenAI-compatible endpoint
   if (geminiKey && geminiKey.length > 5) {
     _openai = new OpenAI({
       apiKey: geminiKey,
@@ -44,46 +41,41 @@ export function getOpenAIClient(): OpenAI {
     return _openai;
   }
 
+  if (openAiKey && openAiKey.length > 10 && !openAiKey.includes("placeholder")) {
+    _openai = new OpenAI({ apiKey: openAiKey });
+    return _openai;
+  }
+
   throw new Error(
-    "[openai] Neither OPENAI_API_KEY nor GEMINI_API_KEY is set. Add one to .env.local (server-side only).",
+    "[openai] GEMINI_API_KEY is not configured. Add it to your environment variables.",
   );
 }
 
 // ---------------------------------------------------------------------------
-// Model configuration
+// Model constants — based on what provider is active
 // ---------------------------------------------------------------------------
 
-/** Get the configured AI model based on available provider credentials. */
 export function getAIModel(): string {
-  const openAiKey = process.env.OPENAI_API_KEY?.trim();
-  if (openAiKey && openAiKey.length > 10 && !openAiKey.includes("placeholder")) {
-    return process.env.OPENAI_MODEL || "gpt-4o-mini";
-  }
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey && geminiKey.length > 5) {
-    return "gemini-2.5-flash-preview-05-20";
+    return process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
   }
-  return "gpt-4o-mini";
+  return process.env.OPENAI_MODEL ?? "gpt-4o-mini";
 }
 
-/** The active AI model used for all Structa AI operations. */
 export const AI_MODEL = (() => {
-  const openAiKey = process.env.OPENAI_API_KEY?.trim();
-  if (openAiKey && openAiKey.length > 10 && !openAiKey.includes("placeholder")) {
-    return process.env.OPENAI_MODEL || "gpt-4o-mini";
-  }
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey && geminiKey.length > 5) {
-    return "gemini-2.5-flash-preview-05-20";
+    return process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
   }
-  return "gpt-4o-mini";
+  return process.env.OPENAI_MODEL ?? "gpt-4o-mini";
 })() as string;
 
-/** Maximum tokens for module summaries (keeps cost low, ~200 words). */
-export const SUMMARY_MAX_TOKENS = 256 as const;
+/** Maximum tokens for module summaries. */
+export const SUMMARY_MAX_TOKENS = 512 as const;
 
 /** Maximum tokens for chat responses. */
-export const CHAT_MAX_TOKENS = 2048 as const;
+export const CHAT_MAX_TOKENS = 4096 as const;
 
 /** Request timeout in milliseconds. */
 export const AI_TIMEOUT_MS = 60_000 as const;

@@ -96,7 +96,7 @@ export async function summarizeModule(input: SummarizeModuleInput): Promise<Summ
 
   try {
     const { text } = await generateAICompletion(prompt, {
-      maxTokens: SUMMARY_MAX_TOKENS,
+      maxTokens: 512,
       temperature: 0.3,
       timeoutMs: AI_TIMEOUT_MS,
     });
@@ -212,3 +212,4 @@ Write a concise, technical one-paragraph summary (2-4 sentences) explaining:
 
 Be specific and factual. Do not mention the file path in your answer. Do not write "This file..." at the start. Focus on what the code actually does.`;
 }
+

@@ -290,7 +290,7 @@ export function ChatPanel({
             </div>
             <div className="px-4 py-3 rounded-xl rounded-tl-sm bg-surface-elevated border border-border flex items-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin text-accent" />
-              <span className="text-xs font-mono text-muted-foreground">Analyzing codebase...</span>
+              <span className="text-xs font-mono text-muted-foreground animate-pulse">Analyzing codebase...</span>
             </div>
           </motion.div>
         )}
@@ -333,7 +333,7 @@ export function ChatPanel({
               onKeyDown={handleKeyDown}
               placeholder="Ask about this codebase... (Enter to send, Shift+Enter for newline)"
               rows={2}
-              className="w-full px-3 py-2.5 rounded-lg border border-border bg-card text-xs font-mono text-foreground
+              className="w-full px-3 py-2.5 rounded-lg border border-border bg-card text-sm font-mono text-foreground
                 placeholder:text-muted-foreground resize-none
                 focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/30
                 transition-all leading-relaxed"
