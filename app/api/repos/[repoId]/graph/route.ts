@@ -15,11 +15,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
-import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { Module } from "@/models/Module";
 import { computeGraphLayout, type RawModuleInput } from "@/lib/layout";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import type { GraphPayload } from "@/types/graph";
 import mongoose from "mongoose";
 
@@ -58,26 +56,15 @@ export async function GET(
 
     const { repoId } = parsedParams.data;
 
-    // 3. Database connection & repo authorization check
-    await connectToDatabase();
-
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
-
-    if (!mongoose.Types.ObjectId.isValid(repoId)) {
-      return NextResponse.json({ error: "Invalid repository ID format." }, { status: 400 });
-    }
-
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repoId),
-      orgId: dbOrg._id,
-    });
-
-    if (!repo) {
+    // 3. Database connection & resilient repo authorization check
+    const authResult = await verifyRepoAccess(repoId, userId, orgId);
+    if (!authResult.authorized || !authResult.repo) {
       return NextResponse.json(
-        { error: "Repository not found or access denied." },
-        { status: 404 },
+        { error: authResult.error ?? "Repository not found or access denied." },
+        { status: authResult.status },
       );
     }
+    const repo = authResult.repo;
 
     // 4. Fetch all Module documents for this repo
     const modules = await Module.find({ repoId: repo._id }).lean();

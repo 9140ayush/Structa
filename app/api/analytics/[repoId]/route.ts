@@ -9,11 +9,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth, clerkClient } from "@clerk/nextjs/server";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { PublicRepository } from "@/models/PublicRepository";
 import { Module } from "@/models/Module";
 import { ModuleVisit } from "@/models/ModuleVisit";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import { normalizeRepoUrl } from "@/lib/repo-url-resolver";
 import { Octokit } from "octokit";
 import mongoose from "mongoose";
@@ -68,12 +67,10 @@ export async function POST(
 
     let targetRepoId: mongoose.Types.ObjectId | null = null;
     if (mongoose.Types.ObjectId.isValid(repoId)) {
-      const dbOrg = await getOrCreateOrganization(orgId, userId);
-      const repo = await Repository.findOne({
-        _id: new mongoose.Types.ObjectId(repoId),
-        orgId: dbOrg._id,
-      });
-      if (repo) targetRepoId = repo._id as mongoose.Types.ObjectId;
+      const authRes = await verifyRepoAccess(repoId, userId, orgId);
+      if (authRes.authorized && authRes.repo) {
+        targetRepoId = authRes.repo._id as mongoose.Types.ObjectId;
+      }
     }
 
     if (!targetRepoId) {
@@ -150,11 +147,10 @@ export async function GET(
     // 1. Check if Workspace Repository
     let workspaceRepo = null;
     if (mongoose.Types.ObjectId.isValid(repoId) && userId) {
-      const dbOrg = await getOrCreateOrganization(orgId, userId);
-      workspaceRepo = await Repository.findOne({
-        _id: new mongoose.Types.ObjectId(repoId),
-        orgId: dbOrg._id,
-      });
+      const authRes = await verifyRepoAccess(repoId, userId, orgId);
+      if (authRes.authorized && authRes.repo) {
+        workspaceRepo = authRes.repo;
+      }
     }
 
     // 2. Check if Explorer PublicRepository

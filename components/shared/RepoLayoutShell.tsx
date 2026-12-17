@@ -1,17 +1,22 @@
-"use client";
-
 /**
  * components/shared/RepoLayoutShell.tsx
  *
  * Client shell for the repository section layout.
- * Controls state for Unified Search (Cmd+K) and renders header & tab navigation.
+ * Features:
+ *  - Automatic sync on repository open (checked via ?auto=true with concurrency lock)
+ *  - Live synchronization status pill (Syncing..., Synced, Sync Failed)
+ *  - One-click manual sync with duplicate click protection
+ *  - Unified Search (Cmd+K)
+ *  - Section tab navigation across all 13 intelligence views
  */
+"use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { ArrowLeft, ShieldCheck, GitBranch, Search } from "lucide-react";
+import { ArrowLeft, ShieldCheck, GitBranch, Search, RefreshCw, AlertCircle } from "lucide-react";
 import { RepoNavTabs } from "@/components/shared/RepoNavTabs";
 import { UnifiedSearchModal } from "@/components/shared/UnifiedSearchModal";
+import { safeFetchJson } from "@/lib/api-client";
 
 interface RepoLayoutShellProps {
   repoId: string;
@@ -37,26 +42,124 @@ export function RepoLayoutShell({
   repoId,
   repoName,
   repoUrl,
-  healthScore,
+  healthScore: initialHealthScore,
   children,
 }: RepoLayoutShellProps) {
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [intelligenceData, setIntelligenceData] = useState<RepoIntelligenceData | null>(null);
+  const [healthScore, setHealthScore] = useState(initialHealthScore);
+  const [syncStatus, setSyncStatus] = useState<"not_synced" | "syncing" | "completed" | "failed">(
+    "not_synced",
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  useEffect(() => {
-    async function loadSearchData() {
-      try {
-        const res = await fetch(`/api/repos/${repoId}/intelligence`);
-        if (res.ok) {
-          const json = await res.json();
-          setIntelligenceData(json);
+  // Poll sync status until finished
+  const pollSyncStatus = useCallback(() => {
+    let attempts = 0;
+    const interval = setInterval(async () => {
+      attempts++;
+      const res = await safeFetchJson<{
+        data?: {
+          syncStatus?: string;
+          healthScore?: number;
+          syncError?: string;
+        };
+      }>(`/api/repos/${repoId}/sync`);
+
+      if (res.ok && res.data?.data) {
+        const status = res.data.data.syncStatus;
+        if (status === "completed") {
+          setSyncStatus("completed");
+          if (res.data.data.healthScore) {
+            setHealthScore(res.data.data.healthScore);
+          }
+          clearInterval(interval);
+          // Broadcast custom event so active section (graph/overview) can reload data
+          window.dispatchEvent(new CustomEvent("structa:repo-synced", { detail: { repoId } }));
+          return;
+        } else if (status === "failed") {
+          setSyncStatus("failed");
+          setSyncError(res.data.data.syncError || "Synchronization failed.");
+          clearInterval(interval);
+          return;
         }
-      } catch {
-        // Non-fatal
+      }
+
+      if (attempts > 30) {
+        clearInterval(interval);
+        setSyncStatus("failed");
+      }
+    }, 2500);
+
+    return () => clearInterval(interval);
+  }, [repoId]);
+
+  // Automatic sync check on initial open
+  useEffect(() => {
+    let active = true;
+
+    async function checkAutoSync() {
+      // 1. Fetch search data
+      safeFetchJson<RepoIntelligenceData>(`/api/repos/${repoId}/intelligence`).then((res) => {
+        if (active && res.ok && res.data) {
+          setIntelligenceData(res.data);
+        }
+      });
+
+      // 2. Trigger automatic sync check (?auto=true)
+      const syncRes = await safeFetchJson<{
+        status?: string;
+        data?: { status?: string; isFresh?: boolean; healthScore?: number };
+      }>(`/api/repos/${repoId}/sync?auto=true`, { method: "POST" });
+
+      if (!active) return;
+
+      if (syncRes.ok) {
+        const status = syncRes.data?.data?.status || syncRes.data?.status;
+        if (status === "syncing") {
+          setSyncStatus("syncing");
+          pollSyncStatus();
+        } else if (status === "completed" || syncRes.data?.data?.isFresh) {
+          setSyncStatus("completed");
+          if (syncRes.data?.data?.healthScore) {
+            setHealthScore(syncRes.data.data.healthScore);
+          }
+        }
+      } else {
+        // Non-blocking error
+        setSyncStatus("failed");
+        setSyncError(syncRes.error || "Auto-sync check failed.");
       }
     }
-    loadSearchData();
-  }, [repoId]);
+
+    checkAutoSync();
+
+    return () => {
+      active = false;
+    };
+  }, [repoId, pollSyncStatus]);
+
+  // Manual sync trigger
+  const handleManualSync = async () => {
+    if (syncStatus === "syncing") return;
+    setSyncStatus("syncing");
+    setSyncError(null);
+
+    const res = await safeFetchJson<{
+      data?: { status?: string; healthScore?: number };
+      healthScore?: number;
+    }>(`/api/repos/${repoId}/sync`, { method: "POST" });
+
+    if (res.ok) {
+      const newScore = res.data?.data?.healthScore ?? res.data?.healthScore;
+      if (newScore) setHealthScore(newScore);
+      setSyncStatus("completed");
+      window.dispatchEvent(new CustomEvent("structa:repo-synced", { detail: { repoId } }));
+    } else {
+      setSyncStatus("failed");
+      setSyncError(res.error || "Manual sync failed.");
+    }
+  };
 
   return (
     <div
@@ -92,10 +195,40 @@ export function RepoLayoutShell({
             className={`hidden sm:inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 rounded-full border bg-card/50 ${getHealthColor(
               healthScore,
             )} border-current/20 shrink-0`}
+            title="Repository Health Score"
           >
             <ShieldCheck className="w-3 h-3" />
             {healthScore}/100
           </span>
+
+          {/* Live Sync Status Indicator & Trigger */}
+          {syncStatus === "syncing" ? (
+            <span
+              className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2.5 py-0.5 rounded-full border border-accent/30 bg-accent/10 text-accent shrink-0"
+              title="Repository analysis and indexing in progress"
+            >
+              <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+              <span>Syncing…</span>
+            </span>
+          ) : syncStatus === "failed" ? (
+            <button
+              onClick={handleManualSync}
+              className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2.5 py-0.5 rounded-full border border-danger/30 bg-danger/10 text-danger hover:bg-danger/20 transition-colors shrink-0"
+              title={syncError || "Sync failed. Click to retry."}
+            >
+              <AlertCircle className="w-3 h-3 shrink-0" />
+              <span>Sync Failed &bull; Retry</span>
+            </button>
+          ) : (
+            <button
+              onClick={handleManualSync}
+              className="hidden sm:inline-flex items-center gap-1.5 font-mono text-[11px] px-2.5 py-0.5 rounded-full border border-border bg-card/60 text-muted-foreground hover:text-foreground hover:border-accent/40 hover:bg-secondary/60 transition-colors shrink-0"
+              title="Click to manually refresh repository data"
+            >
+              <RefreshCw className="w-3 h-3 shrink-0" />
+              <span>Sync</span>
+            </button>
+          )}
         </div>
 
         {/* Global Search Trigger */}

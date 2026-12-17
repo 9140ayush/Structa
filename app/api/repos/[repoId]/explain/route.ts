@@ -20,7 +20,7 @@ import { connectToDatabase } from "@/lib/mongodb";
 import { Repository, type IRepository } from "@/models/Repository";
 import { PublicRepository, type IPublicRepository } from "@/models/PublicRepository";
 import { Module, type IModule, type SummaryStatus } from "@/models/Module";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import { generateAICompletion } from "@/lib/ai/provider";
 import { chatLimiter } from "@/lib/ratelimit";
 import { summarizeModuleBatch, type SummarizeModuleInput } from "@/lib/ai/summarize";
@@ -84,14 +84,10 @@ async function resolveRepo(
   // 1. Check workspace repo if authenticated and repoId is a valid ObjectId
   if (mongoose.Types.ObjectId.isValid(repoId) && userId) {
     try {
-      const dbOrg = await getOrCreateOrganization(orgId, userId);
-      const repo = await Repository.findOne({
-        _id: new mongoose.Types.ObjectId(repoId),
-        orgId: dbOrg._id,
-      });
-      if (repo) {
+      const authRes = await verifyRepoAccess(repoId, userId, orgId);
+      if (authRes.authorized && authRes.repo) {
         return {
-          repo: repo as unknown as IRepository & {
+          repo: authRes.repo as unknown as IRepository & {
             _id: mongoose.Types.ObjectId;
             name: string;
             url: string;

@@ -9,10 +9,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { Module } from "@/models/Module";
 import { Annotation } from "@/models/Annotation";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import mongoose from "mongoose";
 
 const AnnotationCreateSchema = z.object({
@@ -51,18 +50,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     await connectToDatabase();
 
     // 1. Verify Repository access
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repositoryId),
-      orgId: dbOrg._id,
-    });
-
-    if (!repo) {
+    const authRes = await verifyRepoAccess(repositoryId, userId, orgId);
+    if (!authRes.authorized || !authRes.repo) {
       return NextResponse.json(
-        { success: false, error: "Repository not found or access denied." },
-        { status: 404 },
+        { success: false, error: authRes.error ?? "Repository not found or access denied." },
+        { status: authRes.status },
       );
     }
+    const repo = authRes.repo;
 
     // 2. Verify Module belongs to the repository
     const targetModule = await Module.findOne({
@@ -128,18 +123,14 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     await connectToDatabase();
 
     // Verify Repository access
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repositoryId),
-      orgId: dbOrg._id,
-    });
-
-    if (!repo) {
+    const authRes = await verifyRepoAccess(repositoryId, userId, orgId);
+    if (!authRes.authorized || !authRes.repo) {
       return NextResponse.json(
-        { success: false, error: "Repository not found or access denied." },
-        { status: 404 },
+        { success: false, error: authRes.error ?? "Repository not found or access denied." },
+        { status: authRes.status },
       );
     }
+    const repo = authRes.repo;
 
     const query: Record<string, unknown> = { repositoryId: repo._id };
     if (moduleId) {

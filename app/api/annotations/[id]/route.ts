@@ -8,9 +8,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { Annotation } from "@/models/Annotation";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import mongoose from "mongoose";
 
 export async function DELETE(
@@ -42,16 +41,11 @@ export async function DELETE(
     }
 
     // 2. Verify Repository access of target organization
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
-    const repo = await Repository.findOne({
-      _id: annotation.repositoryId,
-      orgId: dbOrg._id,
-    });
-
-    if (!repo) {
+    const authRes = await verifyRepoAccess(annotation.repositoryId.toString(), userId, orgId);
+    if (!authRes.authorized) {
       return NextResponse.json(
-        { success: false, error: "Access denied to repository annotations." },
-        { status: 403 },
+        { success: false, error: authRes.error ?? "Access denied to repository annotations." },
+        { status: authRes.status },
       );
     }
 

@@ -128,12 +128,15 @@ export async function POST(req: Request) {
       url,
       isPrivate: !!isPrivate,
       healthScore: 100,
+      syncStatus: "queued",
+      syncTrigger: "initial",
     });
 
     return NextResponse.json({
       repoId: newRepo._id.toString(),
       name: newRepo.name,
       status: "connected",
+      syncStatus: "queued",
     });
   } catch (err: unknown) {
     console.error("Error connecting repository:", err);

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
-import { Theme, DEFAULT_THEME, THEME_COOKIE_NAME, ThemeSchema } from "@/lib/theme";
+import { Theme, DEFAULT_THEME, THEME_COOKIE_NAME } from "@/lib/theme";
 
 interface ThemeContextType {
   theme: Theme;
@@ -10,20 +10,6 @@ interface ThemeContextType {
 }
 
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
-
-function getCookieTheme(): Theme {
-  if (typeof document === "undefined") return DEFAULT_THEME;
-  try {
-    const match = document.cookie.match(new RegExp(`(^|; )${THEME_COOKIE_NAME}=([^;]+)`));
-    if (match) {
-      const parsed = ThemeSchema.safeParse(decodeURIComponent(match[2]));
-      if (parsed.success) return parsed.data;
-    }
-  } catch {
-    // fallback to default
-  }
-  return DEFAULT_THEME;
-}
 
 function setCookieTheme(theme: Theme) {
   if (typeof document === "undefined") return;

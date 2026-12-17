@@ -1,17 +1,23 @@
 /**
- * POST /api/repos/[repoId]/sync
+ * app/api/repos/[repoId]/sync/route.ts
  *
- * Triggers a full re-parse of a connected GitHub repository:
- * 1. Validate auth and repo ownership
- * 2. Fetch the GitHub file tree via Octokit
- * 3. Download parseable JS/TS file contents (batch, with concurrency limit)
- * 4. Run heuristic parsing pipeline (file tree + import graph)
- * 5. Upsert Module documents into MongoDB
- * 6. Compute and persist health score on the Repository document
- * 7. Return sync result
+ * Full repository synchronization and status API:
+ * - GET: Retrieves current sync status, timestamps, and error messages.
+ * - POST: Triggers repository re-parse and analysis pipeline:
+ *     1. Validates auth and repository access permissions via verifyRepoAccess.
+ *     2. Enforces concurrency sync lock (prevents duplicate jobs/double clicks).
+ *     3. Supports automatic freshness check (?auto=true) to skip unnecessary syncs.
+ *     4. Obtains GitHub token (Clerk OAuth token with GITHUB_TOKEN fallback).
+ *     5. Fetches recursive file tree and parseable source files.
+ *     6. Runs AST heuristic parsing pipeline and computes health score.
+ *     7. Upserts Module documents and architecture snapshot.
+ *     8. Updates repository syncStatus, lastSyncedAt, and health score.
+ *     9. Dispatches background Gemini AI module summarization via Next.js after().
  *
- * Rate-limited by Upstash (5 syncs/user/hour) — see lib/ratelimit.ts.
+ * Rules.md: AI failure must never block graph rendering.
+ * Architecture.md §10: Grounded in repository data, never generic.
  */
+
 import { NextRequest, NextResponse, after } from "next/server";
 import { auth, clerkClient } from "@clerk/nextjs/server";
 import { z } from "zod";
@@ -23,9 +29,8 @@ import { getRepoTree, getBatchFileContents, getRepoHeadSha } from "@/lib/github"
 import { parseRepository, computeHealthScore } from "@/lib/parser";
 import { computeGraphLayout, type RawModuleInput } from "@/lib/layout";
 import { syncLimiter } from "@/lib/ratelimit";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
-import { summarizeModuleBatch } from "@/lib/ai/summarize";
-import type { SummarizeModuleInput } from "@/lib/ai/summarize";
+import { summarizeModuleBatch, type SummarizeModuleInput } from "@/lib/ai/summarize";
+import { verifyRepoAccess, shouldAutoSync, SYNC_LOCK_TIMEOUT_MS } from "@/lib/repo-auth";
 import type { SyncResult } from "@/types/graph";
 import mongoose from "mongoose";
 
@@ -56,32 +61,110 @@ function parseGitHubUrl(url: string): { owner: string; repo: string } | null {
 }
 
 // ---------------------------------------------------------------------------
-// Route Handler
+// GET Handler — Poll synchronization status
 // ---------------------------------------------------------------------------
 
-export async function POST(
+export async function GET(
   _req: NextRequest,
   context: { params: Promise<{ repoId: string }> },
 ): Promise<NextResponse> {
   try {
-    // ------------------------------------------------------------------
-    // 1. Auth
-    // ------------------------------------------------------------------
     const { userId, orgId } = await auth();
-
-    if (!userId) {
-      return NextResponse.json({ error: "Unauthorized. Please log in." }, { status: 401 });
+    const rawParams = await context.params;
+    const parsed = ParamsSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      return NextResponse.json({ error: "Invalid repository ID." }, { status: 400 });
     }
 
-    // ------------------------------------------------------------------
-    // 2. Rate limiting (fail-open if Redis unavailable)
-    // ------------------------------------------------------------------
+    const { repoId } = parsed.data;
+    const authResult = await verifyRepoAccess(repoId, userId, orgId);
+    if (!authResult.authorized || !authResult.repo) {
+      return NextResponse.json(
+        { error: authResult.error ?? "Access denied." },
+        { status: authResult.status },
+      );
+    }
+
+    const repo = authResult.repo;
+    const moduleCount = await Module.countDocuments({ repoId: repo._id });
+
+    // Derive effective status if syncStatus is not explicitly set
+    let effectiveStatus: string = repo.syncStatus || "not_synced";
+    if (repo.syncStatus === "syncing" && repo.syncStartedAt) {
+      // Check if sync lock has expired
+      if (Date.now() - new Date(repo.syncStartedAt).getTime() > SYNC_LOCK_TIMEOUT_MS) {
+        effectiveStatus = repo.lastSyncedAt ? "completed" : "failed";
+      }
+    } else if (!repo.syncStatus) {
+      effectiveStatus = repo.lastSyncedAt ? "completed" : "not_synced";
+    }
+
+    return NextResponse.json({
+      success: true,
+      data: {
+        repositoryId: repo._id.toString(),
+        name: repo.name,
+        syncStatus: effectiveStatus,
+        syncStartedAt: repo.syncStartedAt ? new Date(repo.syncStartedAt).toISOString() : null,
+        lastSyncedAt: repo.lastSyncedAt ? new Date(repo.lastSyncedAt).toISOString() : null,
+        syncError: repo.syncError || "",
+        healthScore: repo.healthScore ?? 100,
+        moduleCount,
+        aiSummariesStatus: repo.aiSummariesStatus || "not_started",
+      },
+    });
+  } catch (err: unknown) {
+    console.error("[GET /api/repos/[repoId]/sync]", err);
+    return NextResponse.json({ error: "Internal server error." }, { status: 500 });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POST Handler — Trigger repository synchronization
+// ---------------------------------------------------------------------------
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ repoId: string }> },
+): Promise<NextResponse> {
+  let targetRepoId: mongoose.Types.ObjectId | null = null;
+
+  try {
+    // 1. Auth check
+    const { userId, orgId } = await auth();
+    if (!userId) {
+      return NextResponse.json(
+        { success: false, error: "Unauthorized. Please log in." },
+        { status: 401 },
+      );
+    }
+
+    // 2. Validate params
+    const rawParams = await context.params;
+    const parsedParams = ParamsSchema.safeParse(rawParams);
+    if (!parsedParams.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: parsedParams.error.issues[0]?.message ?? "Invalid repository ID.",
+        },
+        { status: 400 },
+      );
+    }
+
+    const { repoId } = parsedParams.data;
+
+    // 3. Rate limiting (fail-open if Redis unavailable)
     let rateLimitPassed = true;
     try {
       const { success, limit, remaining, reset } = await syncLimiter.limit(userId);
       if (!success) {
         return NextResponse.json(
-          { error: "Rate limit exceeded. Maximum 5 syncs per hour." },
+          {
+            success: false,
+            error: "Rate limit exceeded. Maximum 5 syncs per hour.",
+            message: "Rate limit exceeded. Maximum 5 syncs per hour.",
+          },
           {
             status: 429,
             headers: {
@@ -94,87 +177,146 @@ export async function POST(
       }
     } catch (rlErr: unknown) {
       console.warn("[sync] Rate limiter unavailable, failing open:", rlErr);
-      rateLimitPassed = false; // logged but allowed
+      rateLimitPassed = false;
     }
 
-    // ------------------------------------------------------------------
-    // 3. Validate params
-    // ------------------------------------------------------------------
-    const rawParams = await context.params;
-    const parsedParams = ParamsSchema.safeParse(rawParams);
-    if (!parsedParams.success) {
+    // 4. Verify repo ownership and access
+    const authResult = await verifyRepoAccess(repoId, userId, orgId);
+    if (!authResult.authorized || !authResult.repo) {
       return NextResponse.json(
-        { error: parsedParams.error.issues[0]?.message ?? "Invalid params." },
-        { status: 400 },
+        { success: false, error: authResult.error ?? "Repository not found or access denied." },
+        { status: authResult.status },
       );
     }
 
-    const { repoId } = parsedParams.data;
+    const repo = authResult.repo;
+    targetRepoId = repo._id as mongoose.Types.ObjectId;
 
-    // ------------------------------------------------------------------
-    // 4. Verify repo ownership
-    // ------------------------------------------------------------------
-    await connectToDatabase();
+    // 5. Check if caller requested automatic freshness-only check (?auto=true)
+    const url = new URL(req.url);
+    const isAuto = url.searchParams.get("auto") === "true";
+    const triggerType: "initial" | "automatic" | "manual" = isAuto
+      ? "automatic"
+      : !repo.lastSyncedAt
+        ? "initial"
+        : "manual";
 
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
+    const moduleCountExisting = await Module.countDocuments({ repoId: repo._id });
 
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repoId),
-      orgId: dbOrg._id,
-    });
-
-    if (!repo) {
-      return NextResponse.json(
-        { error: "Repository not found or access denied." },
-        { status: 404 },
-      );
+    if (isAuto && !shouldAutoSync(repo, moduleCountExisting)) {
+      // Repository is already fresh and doesn't need re-sync
+      return NextResponse.json({
+        success: true,
+        status: "completed",
+        message: "Repository is already up to date.",
+        data: {
+          repositoryId: repo._id.toString(),
+          status: "completed",
+          isFresh: true,
+          lastSyncedAt: repo.lastSyncedAt ? new Date(repo.lastSyncedAt).toISOString() : null,
+          healthScore: repo.healthScore ?? 100,
+        },
+      });
     }
 
-    // ------------------------------------------------------------------
-    // 5. Obtain GitHub OAuth token via Clerk
-    // ------------------------------------------------------------------
-    const client = await clerkClient();
-    const oauthRes = await client.users.getUserOauthAccessToken(userId, "oauth_github");
-    const token = oauthRes.data[0]?.token;
+    // 6. Concurrency synchronization lock (prevent duplicate runs)
+    const isCurrentlySyncing =
+      repo.syncStatus === "syncing" &&
+      repo.syncStartedAt &&
+      Date.now() - new Date(repo.syncStartedAt).getTime() < SYNC_LOCK_TIMEOUT_MS;
+
+    if (isCurrentlySyncing) {
+      return NextResponse.json({
+        success: true,
+        status: "syncing",
+        message: "Synchronization is already in progress for this repository.",
+        data: {
+          repositoryId: repo._id.toString(),
+          status: "syncing",
+          syncStartedAt: repo.syncStartedAt ? new Date(repo.syncStartedAt).toISOString() : null,
+        },
+      });
+    }
+
+    // 7. Acquire sync lock in MongoDB
+    await Repository.updateOne(
+      { _id: repo._id },
+      {
+        $set: {
+          syncStatus: "syncing",
+          syncStartedAt: new Date(),
+          syncTrigger: triggerType,
+          syncError: "",
+        },
+      },
+    );
+
+    // 8. Obtain GitHub token: Clerk OAuth token with GITHUB_TOKEN fallback
+    let token: string | undefined;
+    try {
+      const client = await clerkClient();
+      const oauthRes = await client.users.getUserOauthAccessToken(userId, "oauth_github");
+      token = oauthRes.data[0]?.token;
+    } catch {
+      // Clerk OAuth token fetch failed or user logged in via other method
+    }
+
+    if (!token && process.env.GITHUB_TOKEN) {
+      token = process.env.GITHUB_TOKEN;
+    }
 
     if (!token) {
+      await Repository.updateOne(
+        { _id: repo._id },
+        {
+          $set: {
+            syncStatus: "failed",
+            syncError:
+              "GitHub access token not available. Please connect GitHub or configure GITHUB_TOKEN.",
+          },
+        },
+      );
       return NextResponse.json(
-        { error: "GitHub OAuth token not found. Please reconnect your GitHub account." },
+        {
+          success: false,
+          status: "failed",
+          error:
+            "GitHub access token not found. Please connect your GitHub account in profile settings.",
+          message: "GitHub access token not found. Please connect your GitHub account.",
+        },
         { status: 400 },
       );
     }
 
-    // ------------------------------------------------------------------
-    // 6. Parse the GitHub URL to get owner/repo
-    // ------------------------------------------------------------------
+    // 9. Parse GitHub repository URL
     const repoHandle = parseGitHubUrl(repo.url);
     if (!repoHandle) {
-      return NextResponse.json({ error: "Cannot parse GitHub repository URL." }, { status: 400 });
+      await Repository.updateOne(
+        { _id: repo._id },
+        { $set: { syncStatus: "failed", syncError: "Cannot parse GitHub repository URL." } },
+      );
+      return NextResponse.json(
+        { success: false, status: "failed", error: "Cannot parse GitHub repository URL." },
+        { status: 400 },
+      );
     }
 
-    // ------------------------------------------------------------------
-    // 7. Fetch full recursive file tree from GitHub
-    // ------------------------------------------------------------------
+    // 10. Fetch recursive file tree from GitHub
     const { tree, truncated } = await getRepoTree(token, repoHandle.owner, repoHandle.repo);
-
     if (truncated) {
       console.warn(
         `[sync] GitHub tree was truncated for ${repoHandle.owner}/${repoHandle.repo}. Large monorepo — results will be partial.`,
       );
     }
 
-    // ------------------------------------------------------------------
-    // 8. Download parseable JS/TS file contents
-    // ------------------------------------------------------------------
+    // 11. Download parseable JS/TS file contents (limit 500 for serverless performance)
     const PARSEABLE_EXTS = new Set(["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"]);
-
     const parseablePaths = tree
       .filter((item) => {
         if (item.type !== "blob") return false;
         const ext = item.path.split(".").pop() ?? "";
         return PARSEABLE_EXTS.has(ext);
       })
-      // Limit to 500 files for MVP performance
       .slice(0, 500)
       .map((item) => item.path);
 
@@ -187,21 +329,16 @@ export async function POST(
 
     const contentMap = new Map<string, string>(fetchedFiles.map((f) => [f.path, f.content]));
 
-    // ------------------------------------------------------------------
-    // 9. Run parsing pipeline
-    // ------------------------------------------------------------------
+    // 12. Run heuristic parsing pipeline
     const parseResult = parseRepository(tree, contentMap);
 
-    // ------------------------------------------------------------------
-    // 10. Compute health score (Task 4)
-    // ------------------------------------------------------------------
+    // 13. Compute health score
     const healthScore = computeHealthScore(parseResult);
 
-    // ------------------------------------------------------------------
-    // 11. Upsert Module documents
-    // ------------------------------------------------------------------
+    // 14. Upsert Module documents
+    await connectToDatabase();
 
-    // First: Prune any stale modules that were deleted or renamed in the repository
+    // Prune stale modules deleted or renamed in git
     const existingModules = await Module.find({ repoId: repo._id }).select("path").lean();
     const newPaths = new Set(parseResult.modules.map((mod) => mod.path));
     const pathsToDelete = existingModules.map((m) => m.path).filter((path) => !newPaths.has(path));
@@ -210,7 +347,7 @@ export async function POST(
       await Module.deleteMany({ repoId: repo._id, path: { $in: pathsToDelete } });
     }
 
-    // Second: upsert all modules without import refs (we need _ids first)
+    // Upsert all modules
     const upsertOps = parseResult.modules.map((mod) => {
       const summaryStatusValue: import("@/models/Module").SummaryStatus =
         mod.type === "folder" ? "skipped" : "pending";
@@ -225,7 +362,6 @@ export async function POST(
               loc: mod.loc,
               complexityScore: mod.complexityScore,
             },
-            // Only set summary fields on insert of brand-new modules
             $setOnInsert: {
               summary: "" as string,
               summaryStatus: summaryStatusValue,
@@ -240,7 +376,7 @@ export async function POST(
       await Module.bulkWrite(upsertOps);
     }
 
-    // Second pass: wire up import references using resolved _ids
+    // Wire import references using resolved _ids
     const allModuleDocs = await Module.find({ repoId: repo._id }).select("_id path").lean();
     const pathToId = new Map<string, mongoose.Types.ObjectId>(
       allModuleDocs.map((m) => [m.path, m._id as mongoose.Types.ObjectId]),
@@ -293,27 +429,12 @@ export async function POST(
       await Module.bulkWrite(allWireOps);
     }
 
-    // ------------------------------------------------------------------
-    // 12. Persist health score + lastSyncedAt on Repository
-    // ------------------------------------------------------------------
-    await Repository.updateOne(
-      { _id: repo._id },
-      {
-        $set: {
-          healthScore,
-          lastSyncedAt: new Date(),
-        },
-      },
-    );
-
-    // ------------------------------------------------------------------
-    // 12.5. Create Architecture Snapshot (Task 3)
-    // ------------------------------------------------------------------
+    // 15. Create Architecture Snapshot
+    let commitSha = "";
     try {
       const headData = await getRepoHeadSha(token, repoHandle.owner, repoHandle.repo);
-      const commitSha = headData.commitSha;
+      commitSha = headData.commitSha;
 
-      // Compute graph layout for this version's snapshot
       const rawInputsForLayout: RawModuleInput[] = allModuleDocs.map((mod) => {
         const matchedMod = parseResult.modules.find((m) => m.path === mod.path);
         const importPaths = matchedMod?.imports || [];
@@ -342,13 +463,9 @@ export async function POST(
       });
 
       const currentGraphPayload = computeGraphLayout(rawInputsForLayout);
-
-      // Enforce single snapshot per commit
       const existingSnap = await Snapshot.findOne({ repoId: repo._id, commitSha });
       if (!existingSnap) {
-        // Find previous snapshot
         const prevSnap = await Snapshot.findOne({ repoId: repo._id }).sort({ createdAt: -1 });
-
         let diffFromPrevious = null;
         if (prevSnap && prevSnap.graphJson) {
           diffFromPrevious = calculateSnapshotDiff(
@@ -368,52 +485,104 @@ export async function POST(
       console.warn("[sync] Failed to create architecture snapshot:", snapErr);
     }
 
-    // ------------------------------------------------------------------
-    // 13. Return result immediately — AI summarization runs after response
-    // Rules.md: AI failure must never block graph rendering.
-    // Architecture.md §10: Never block graph rendering on AI failure.
-    // ------------------------------------------------------------------
-    const result: SyncResult = {
+    // 16. Update Repository record with completed state
+    const now = new Date();
+    await Repository.updateOne(
+      { _id: repo._id },
+      {
+        $set: {
+          syncStatus: "completed",
+          lastSyncedAt: now,
+          healthScore,
+          syncError: "",
+          latestCommitSha: commitSha,
+        },
+      },
+    );
+
+    // 17. Return sync result immediately
+    const syncedAtIso = now.toISOString();
+    const result: SyncResult & {
+      success: boolean;
+      data: {
+        repositoryId: string;
+        status: string;
+        syncedAt: string;
+        healthScore: number;
+        moduleCount: number;
+        edgeCount: number;
+      };
+    } = {
+      success: true,
       status: "synced",
       repoId: repo._id.toString(),
       healthScore,
       moduleCount: parseResult.modules.length,
       edgeCount: parseResult.edges.length,
-      syncedAt: new Date().toISOString(),
+      syncedAt: syncedAtIso,
+      data: {
+        repositoryId: repo._id.toString(),
+        status: "completed",
+        syncedAt: syncedAtIso,
+        healthScore,
+        moduleCount: parseResult.modules.length,
+        edgeCount: parseResult.edges.length,
+      },
     };
 
-    // Schedule AI summarization after sync response is returned.
-    // Uses Next.js after() to keep the serverless execution context alive on Vercel.
+    // 18. Dispatch background AI summarization via Gemini
     after(async () => {
       try {
-        await runAISummarization(repo._id, parseResult.modules, contentMap, pathToId);
+        await runAISummarization(
+          repo._id as mongoose.Types.ObjectId,
+          parseResult.modules,
+          contentMap,
+          pathToId,
+        );
       } catch (bgErr: unknown) {
         console.error("[sync] Background summarization failed:", bgErr);
       }
     });
 
-    if (!rateLimitPassed) {
-      return NextResponse.json(result, {
-        headers: { "X-RateLimit-Warning": "rate-limiter-unavailable" },
-      });
+    return NextResponse.json(result, {
+      headers: rateLimitPassed ? {} : { "X-RateLimit-Warning": "rate-limiter-unavailable" },
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : "Internal server error during sync.";
+    console.error("[POST /api/repos/[repoId]/sync]", err);
+
+    if (targetRepoId) {
+      try {
+        await Repository.updateOne(
+          { _id: targetRepoId },
+          {
+            $set: {
+              syncStatus: "failed",
+              syncError: errorMsg,
+            },
+          },
+        );
+      } catch {
+        // Ignore DB write error during exception
+      }
     }
 
-    return NextResponse.json(result);
-  } catch (err: unknown) {
-    console.error("[POST /api/repos/[repoId]/sync]", err);
-    return NextResponse.json({ error: "Internal server error during sync." }, { status: 500 });
+    return NextResponse.json(
+      {
+        success: false,
+        status: "failed",
+        error: errorMsg,
+        message: errorMsg,
+      },
+      { status: 500 },
+    );
   }
 }
 
 // ---------------------------------------------------------------------------
-// AI Summarization (runs after sync response is sent)
+// Background AI Summarization (runs after sync response is returned)
 // ---------------------------------------------------------------------------
 
-/**
- * Runs AI summarization for all file modules in the repository.
- * Called fire-and-forget from the sync handler — never blocks the sync response.
- * All errors are caught internally and written to MongoDB.
- */
 async function runAISummarization(
   repoId: mongoose.Types.ObjectId,
   modules: Array<{
@@ -427,12 +596,9 @@ async function runAISummarization(
   pathToId: Map<string, mongoose.Types.ObjectId>,
 ): Promise<void> {
   try {
-    // Only summarize file modules (folders are skipped inside summarizeModuleBatch)
     const fileModules = modules.filter((m) => m.type === "file");
 
-    // Build inputs for the summarization service
     const inputs: SummarizeModuleInput[] = fileModules.map((mod) => {
-      // Count how many modules import this one (reverse index from parseResult)
       const importedByCount = modules.filter((m) => m.imports.includes(mod.path)).length;
       return {
         path: mod.path,
@@ -453,14 +619,11 @@ async function runAISummarization(
       return;
     }
 
-    console.log(`[summarize] Starting AI summarization for ${inputs.length} file modules...`);
-
     await Repository.findByIdAndUpdate(repoId, {
       aiSummariesStatus: "generating",
       aiSummariesError: "",
     });
 
-    // Mark all file modules as 'generating' before starting
     const generatingIds = fileModules
       .map((m) => pathToId.get(m.path))
       .filter((id): id is mongoose.Types.ObjectId => !!id);
@@ -472,10 +635,8 @@ async function runAISummarization(
       );
     }
 
-    // Run batch summarization (max 3 concurrent — cost-controlled)
     const batchResult = await summarizeModuleBatch(inputs, 3);
 
-    // Write results back to MongoDB
     const writeOps = Array.from(batchResult.results.entries())
       .map(([path, result]) => {
         const moduleId = pathToId.get(path);
@@ -499,7 +660,6 @@ async function runAISummarization(
       await Module.bulkWrite(writeOps);
     }
 
-    // Determine final status
     const finalStatus =
       batchResult.failed > 0 && batchResult.done === 0
         ? "failed"
@@ -519,12 +679,7 @@ async function runAISummarization(
       aiSummariesStatus: finalStatus,
       aiSummariesError: firstError,
     });
-
-    console.log(
-      `[summarize] Completed: ${batchResult.done} done, ${batchResult.skipped} skipped, ${batchResult.failed} failed.`,
-    );
   } catch (err: unknown) {
-    // Never propagate — this is fire-and-forget
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error("[summarize] Unexpected error in runAISummarization:", err);
     try {
@@ -533,10 +688,14 @@ async function runAISummarization(
         aiSummariesError: errMsg,
       });
     } catch {
-      // Ignore DB write error in catch
+      // Ignore DB write error
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Snapshot Diff calculation
+// ---------------------------------------------------------------------------
 
 interface GraphNodeLike {
   id: string;
@@ -563,10 +722,6 @@ interface GraphLike {
   edges?: GraphEdgeLike[];
 }
 
-/**
- * Calculates differences between two graph visualization states.
- * Detects added/removed/changed nodes and edges.
- */
 function calculateSnapshotDiff(oldGraph: GraphLike, newGraph: GraphLike) {
   const oldNodes = new Map<string, GraphNodeLike>((oldGraph?.nodes || []).map((n) => [n.path, n]));
   const newNodes = new Map<string, GraphNodeLike>((newGraph?.nodes || []).map((n) => [n.path, n]));

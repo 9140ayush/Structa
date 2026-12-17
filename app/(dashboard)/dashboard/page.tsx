@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { GitBranch, Plus, Search, AlertCircle, Loader2, Database, Check } from "lucide-react";
 import { RepoCard, RepoCardSkeleton } from "@/components/shared/RepoCard";
 import type { RepoCardData } from "@/components/shared/RepoCard";
+import { safeFetchJson } from "@/lib/api-client";
 
 interface GitHubRepo {
   id: string;
@@ -39,12 +40,11 @@ export default function DashboardPage() {
     setIsLoadingRepos(true);
     setErrorMessage("");
     try {
-      const res = await fetch("/api/repos");
-      const data = await res.json();
+      const res = await safeFetchJson<{ repos?: ConnectedRepo[] }>("/api/repos");
       if (!res.ok) {
-        throw new Error(data.error || "Failed to fetch repositories");
+        throw new Error(res.error || "Failed to fetch repositories");
       }
-      setConnectedRepos(data.repos || []);
+      setConnectedRepos(res.data?.repos || []);
     } catch (err: unknown) {
       console.error(err);
       setErrorMessage((err as Error).message || "Error loading connected repositories");
@@ -58,12 +58,11 @@ export default function DashboardPage() {
     setIsLoadingGithub(true);
     setErrorMessage("");
     try {
-      const res = await fetch("/api/repos?source=github");
-      const data = await res.json();
+      const res = await safeFetchJson<{ repos?: GitHubRepo[] }>("/api/repos?source=github");
       if (!res.ok) {
-        throw new Error(data.error || "Failed to load GitHub repositories");
+        throw new Error(res.error || "Failed to load GitHub repositories");
       }
-      setGithubRepos(data.repos || []);
+      setGithubRepos(res.data?.repos || []);
     } catch (err: unknown) {
       console.error(err);
       setErrorMessage(
@@ -86,13 +85,27 @@ export default function DashboardPage() {
     }
   }, [isModalOpen, fetchGithubRepos]);
 
+  // Poll connected repos if any repo is currently syncing
+  useEffect(() => {
+    const hasSyncing = connectedRepos.some(
+      (r) => r.syncStatus === "syncing" || r.syncStatus === "queued",
+    );
+    if (!hasSyncing) return;
+
+    const timer = setInterval(() => {
+      fetchConnectedRepos();
+    }, 3000);
+
+    return () => clearInterval(timer);
+  }, [connectedRepos, fetchConnectedRepos]);
+
   // Connect a repository
   const handleConnectRepo = async (repo: GitHubRepo) => {
     setConnectingRepoId(repo.id);
     setErrorMessage("");
     setSuccessMessage("");
     try {
-      const res = await fetch("/api/repos", {
+      const res = await safeFetchJson<{ repoId?: string }>("/api/repos", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -103,17 +116,18 @@ export default function DashboardPage() {
         }),
       });
 
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || "Failed to connect repository");
+        throw new Error(res.error || "Failed to connect repository");
       }
 
-      setSuccessMessage(`Successfully connected ${repo.name}! Parsing repository...`);
+      setSuccessMessage(
+        `Successfully connected ${repo.name}! Initializing automatic synchronization...`,
+      );
       await fetchConnectedRepos();
 
       // Trigger automatic initial sync for the newly connected repo
-      if (data.repoId) {
-        fetch(`/api/repos/${data.repoId}/sync`, { method: "POST" })
+      if (res.data?.repoId) {
+        safeFetchJson(`/api/repos/${res.data.repoId}/sync`, { method: "POST" })
           .then(() => fetchConnectedRepos())
           .catch((syncErr) => console.error("Initial auto-sync error:", syncErr));
       }
@@ -141,10 +155,9 @@ export default function DashboardPage() {
     async (repoId: string) => {
       setErrorMessage("");
       try {
-        const res = await fetch(`/api/repos/${repoId}/sync`, { method: "POST" });
-        const data = await res.json();
+        const res = await safeFetchJson(`/api/repos/${repoId}/sync`, { method: "POST" });
         if (!res.ok) {
-          throw new Error(data.error || "Sync failed.");
+          throw new Error(res.error || "Sync failed.");
         }
         // Refresh connected repos to pick up the new health score
         await fetchConnectedRepos();

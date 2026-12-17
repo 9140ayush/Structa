@@ -20,9 +20,9 @@ This document provides a comprehensive, step-by-step manual QA verification guid
 
 ## 3. Environment Setup
 
-1. Copy `.env.local.example` to `.env.local`:
+1. Copy `.env.example` to `.env.local`:
    ```bash
-   cp .env.local.example .env.local
+   cp .env.example .env.local
    ```
 2. Fill in the required environment variables in `.env.local`.
 

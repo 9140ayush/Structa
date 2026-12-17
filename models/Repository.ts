@@ -17,6 +17,12 @@ export interface IRepository extends Document {
   /** AI summary generation lifecycle status */
   aiSummariesStatus?: "not_started" | "generating" | "completed" | "failed" | "partial";
   aiSummariesError?: string;
+  /** Repository synchronization lifecycle status */
+  syncStatus?: "not_synced" | "queued" | "syncing" | "completed" | "failed";
+  syncStartedAt?: Date;
+  syncError?: string;
+  syncTrigger?: "initial" | "automatic" | "manual";
+  latestCommitSha?: string;
 }
 
 const RepositorySchema: Schema = new Schema<IRepository>({
@@ -38,6 +44,19 @@ const RepositorySchema: Schema = new Schema<IRepository>({
     default: "not_started",
   },
   aiSummariesError: { type: String, default: "" },
+  syncStatus: {
+    type: String,
+    enum: ["not_synced", "queued", "syncing", "completed", "failed"],
+    default: "not_synced",
+  },
+  syncStartedAt: { type: Date },
+  syncError: { type: String, default: "" },
+  syncTrigger: {
+    type: String,
+    enum: ["initial", "automatic", "manual"],
+    default: "manual",
+  },
+  latestCommitSha: { type: String, default: "" },
 });
 
 export const Repository: Model<IRepository> =

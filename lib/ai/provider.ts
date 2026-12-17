@@ -134,4 +134,3 @@ export async function generateAICompletion(
 
   throw new Error("No active AI provider succeeded (checked Gemini & OpenAI).");
 }
-

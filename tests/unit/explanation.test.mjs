@@ -106,6 +106,12 @@ test("generateGroundedRepoExplanation produces clean, structured markdown withou
   });
 
   assert.ok(explanation.includes("## 1. What it does"), "Must include section 1");
-  assert.ok(!explanation.includes("401 Unauthorized"), "Must not leak raw API errors into explanation text");
-  assert.ok(!explanation.includes("sk-"), "Must never leak API key substrings into explanation text");
+  assert.ok(
+    !explanation.includes("401 Unauthorized"),
+    "Must not leak raw API errors into explanation text",
+  );
+  assert.ok(
+    !explanation.includes("sk-"),
+    "Must never leak API key substrings into explanation text",
+  );
 });

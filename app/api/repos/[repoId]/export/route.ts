@@ -11,10 +11,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
-import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { Module } from "@/models/Module";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import { getOpenAIClient, AI_MODEL } from "@/lib/openai";
 import mongoose from "mongoose";
 
@@ -61,23 +59,14 @@ export async function GET(
     // ------------------------------------------------------------------
     // 3. Verify repo ownership
     // ------------------------------------------------------------------
-    await connectToDatabase();
-
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
-
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repoId),
-      orgId: dbOrg._id,
-    })
-      .select("name url healthScore lastSyncedAt isPrivate")
-      .lean();
-
-    if (!repo) {
+    const authResult = await verifyRepoAccess(repoId, userId, orgId);
+    if (!authResult.authorized || !authResult.repo) {
       return NextResponse.json(
-        { error: "Repository not found or access denied." },
-        { status: 404 },
+        { error: authResult.error ?? "Repository not found or access denied." },
+        { status: authResult.status },
       );
     }
+    const repo = authResult.repo;
 
     // ------------------------------------------------------------------
     // 4. Collect module summaries for the doc

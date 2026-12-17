@@ -20,7 +20,6 @@ import {
   AlertCircle,
   Search,
   Download,
-  RefreshCw,
   MessageSquare,
   Sparkles,
   Square,
@@ -199,8 +198,7 @@ export function ChatPanel({
         <div className="px-4 py-2 flex items-center gap-2 bg-accent/10 border-b border-accent/20 text-accent text-xs font-mono shrink-0">
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">
-            Focused on:{" "}
-            <strong className="text-foreground">{nodeContext.nodePath}</strong>
+            Focused on: <strong className="text-foreground">{nodeContext.nodePath}</strong>
           </span>
         </div>
       )}
@@ -304,7 +302,11 @@ export function ChatPanel({
           >
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span className="flex-1">{error}</span>
-            <button onClick={clearError} title="Dismiss error" className="ml-auto shrink-0 hover:opacity-70 transition-opacity">
+            <button
+              onClick={clearError}
+              title="Dismiss error"
+              className="ml-auto shrink-0 hover:opacity-70 transition-opacity"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </motion.div>

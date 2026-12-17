@@ -13,12 +13,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { PublicRepository } from "@/models/PublicRepository";
 import { Module } from "@/models/Module";
 import { ChatSession } from "@/models/ChatSession";
 import { chatLimiter } from "@/lib/ratelimit";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import { getOpenAIClient, AI_MODEL, CHAT_MAX_TOKENS } from "@/lib/openai";
 import mongoose from "mongoose";
 
@@ -164,18 +163,14 @@ export async function POST(req: NextRequest): Promise<Response> {
     });
   } else {
     // Workspace Mode
-    const dbOrg = await getOrCreateOrganization(orgId, userId!);
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repoId),
-      orgId: dbOrg._id,
-    });
-
-    if (!repo) {
+    const authResult = await verifyRepoAccess(repoId, userId!, orgId);
+    if (!authResult.authorized || !authResult.repo) {
       return NextResponse.json(
-        { error: "Repository not found or access denied." },
-        { status: 404 },
+        { error: authResult.error ?? "Repository not found or access denied." },
+        { status: authResult.status },
       );
     }
+    const repo = authResult.repo;
 
     targetRepoObjectId = repo._id as mongoose.Types.ObjectId;
     repoName = repo.name;
@@ -208,12 +203,14 @@ export async function POST(req: NextRequest): Promise<Response> {
       const combined = targetModule
         ? [
             targetModule as { path: string; summary: string; complexityScore: number; loc: number },
-            ...(relatedModules as Array<{
-              path: string;
-              summary: string;
-              complexityScore: number;
-              loc: number;
-            }>).filter((m) => m.path !== (targetModule as { path: string }).path),
+            ...(
+              relatedModules as Array<{
+                path: string;
+                summary: string;
+                complexityScore: number;
+                loc: number;
+              }>
+            ).filter((m) => m.path !== (targetModule as { path: string }).path),
           ]
         : (relatedModules as Array<{
             path: string;
@@ -230,7 +227,10 @@ export async function POST(req: NextRequest): Promise<Response> {
       }>;
     } else if (contextMode === "file" && filePath) {
       // File-focused: get the specific file + its neighbors
-      moduleQuery = { ...moduleQuery, path: { $regex: filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" } };
+      moduleQuery = {
+        ...moduleQuery,
+        path: { $regex: filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" },
+      };
       const fileModules = await Module.find(moduleQuery)
         .limit(5)
         .select("path summary complexityScore loc")
@@ -250,7 +250,14 @@ export async function POST(req: NextRequest): Promise<Response> {
       const filePathSet = new Set((fileModules as Array<{ path: string }>).map((m) => m.path));
       const combined = [
         ...fileModules,
-        ...(remaining as Array<{ path: string; summary: string; complexityScore: number; loc: number }>).filter((m) => !filePathSet.has(m.path)),
+        ...(
+          remaining as Array<{
+            path: string;
+            summary: string;
+            complexityScore: number;
+            loc: number;
+          }>
+        ).filter((m) => !filePathSet.has(m.path)),
       ];
 
       groundingModules = combined as Array<{

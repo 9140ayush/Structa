@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import { useGraphData } from "@/hooks/use-graph-data";
 import { GraphCanvasWrapper } from "@/components/three/GraphCanvasWrapper";
+import { safeFetchJson } from "@/lib/api-client";
 import dynamic from "next/dynamic";
 
 // Dynamically import ChatPanel (code-split — Architecture.md §9)
@@ -237,18 +238,30 @@ export default function GraphPage({ params }: GraphPageProps) {
     return set;
   }, [data]);
 
+  // Listen for sync completion event from layout shell
+  useEffect(() => {
+    const onSynced = (e: Event) => {
+      const customEvent = e as CustomEvent<{ repoId?: string }>;
+      if (!customEvent.detail?.repoId || customEvent.detail.repoId === repoId) {
+        void refetch();
+      }
+    };
+    window.addEventListener("structa:repo-synced", onSynced);
+    return () => window.removeEventListener("structa:repo-synced", onSynced);
+  }, [repoId, refetch]);
+
   // Sync handler
   const handleSync = async () => {
     if (isSyncing) return;
     setIsSyncing(true);
     setSyncError(null);
     try {
-      const res = await fetch(`/api/repos/${repoId}/sync`, { method: "POST" });
-      const payload = await res.json();
+      const res = await safeFetchJson(`/api/repos/${repoId}/sync`, { method: "POST" });
       if (!res.ok) {
-        throw new Error(payload.error || "Failed to sync repository.");
+        throw new Error(res.error || "Failed to sync repository.");
       }
       await refetch();
+      window.dispatchEvent(new CustomEvent("structa:repo-synced", { detail: { repoId } }));
     } catch (err: unknown) {
       setSyncError((err as Error).message || "Sync failed.");
     } finally {

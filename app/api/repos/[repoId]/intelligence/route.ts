@@ -14,10 +14,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
-import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { Module } from "@/models/Module";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import mongoose from "mongoose";
 
 // ---------------------------------------------------------------------------
@@ -56,25 +54,15 @@ export async function GET(
     }
     const { repoId } = parsedParams.data;
 
-    // 3. DB + org membership check
-    await connectToDatabase();
-    const dbOrg = await getOrCreateOrganization(orgId, userId);
-
-    if (!mongoose.Types.ObjectId.isValid(repoId)) {
-      return NextResponse.json({ error: "Invalid repository ID format." }, { status: 400 });
-    }
-
-    const repo = await Repository.findOne({
-      _id: new mongoose.Types.ObjectId(repoId),
-      orgId: dbOrg._id,
-    }).lean();
-
-    if (!repo) {
+    // 3. Resilient DB + org membership check
+    const authResult = await verifyRepoAccess(repoId, userId, orgId);
+    if (!authResult.authorized || !authResult.repo) {
       return NextResponse.json(
-        { error: "Repository not found or access denied." },
-        { status: 404 },
+        { error: authResult.error ?? "Repository not found or access denied." },
+        { status: authResult.status },
       );
     }
+    const repo = authResult.repo;
 
     // 4. Fetch all modules
     const modules = await Module.find({ repoId: repo._id }).lean();
@@ -86,6 +74,7 @@ export async function GET(
         repoUrl: repo.url,
         isPrivate: repo.isPrivate,
         healthScore: repo.healthScore ?? 100,
+        syncStatus: repo.syncStatus || (repo.lastSyncedAt ? "completed" : "not_synced"),
         lastSyncedAt: repo.lastSyncedAt?.toISOString() ?? null,
         moduleCount: 0,
         fileCount: 0,
@@ -204,6 +193,7 @@ export async function GET(
       repoUrl: repo.url,
       isPrivate: repo.isPrivate,
       healthScore: repo.healthScore ?? 100,
+      syncStatus: repo.syncStatus || (repo.lastSyncedAt ? "completed" : "not_synced"),
       lastSyncedAt: repo.lastSyncedAt?.toISOString() ?? null,
       moduleCount: modules.length,
       fileCount: fileModules.length,

@@ -152,7 +152,7 @@ export function generateGroundedModuleSummary(input: FallbackModuleInput): strin
  * Generate a complete repository-level explanation grounded in AST analysis.
  */
 export function generateGroundedRepoExplanation(input: FallbackRepoInput): string {
-  const { repoName, mode, modules, stats, aiError } = input;
+  const { repoName, mode, modules, stats } = input;
 
   // Identify entry points
   const entryPoints = modules.filter(
@@ -199,7 +199,10 @@ ${keyComponents
 When someone accesses the application, execution starts at primary entry doorways that prepare the user interface:
 ${entryPoints
   .slice(0, 5)
-  .map((m) => `- **\`${m.path}\`**: Functions as a primary route or layout entry point that initializes the view.`)
+  .map(
+    (m) =>
+      `- **\`${m.path}\`**: Functions as a primary route or layout entry point that initializes the view.`,
+  )
   .join("\n")}
 
 ## 5. External integrations (Helpers & Tools)
@@ -245,7 +248,10 @@ ${keyComponents
 Application bootstrap and request lifecycles initiate through designated root entry points:
 ${entryPoints
   .slice(0, 5)
-  .map((m) => `- **\`${m.path}\`**: Root lifecycle entry point (${m.loc} LOC) responsible for route initialization and layout scaffolding.`)
+  .map(
+    (m) =>
+      `- **\`${m.path}\`**: Root lifecycle entry point (${m.loc} LOC) responsible for route initialization and layout scaffolding.`,
+  )
   .join("\n")}
 
 ## 5. External integrations & Contracts

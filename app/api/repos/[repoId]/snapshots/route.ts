@@ -8,10 +8,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/mongodb";
-import { Repository } from "@/models/Repository";
 import { PublicRepository } from "@/models/PublicRepository";
 import { Snapshot } from "@/models/Snapshot";
-import { getOrCreateOrganization } from "@/lib/auth-sync";
+import { verifyRepoAccess } from "@/lib/repo-auth";
 import mongoose from "mongoose";
 
 const ParamsSchema = z.object({
@@ -43,12 +42,10 @@ export async function GET(
     let publicRepo = null;
 
     if (mongoose.Types.ObjectId.isValid(repoId) && userId) {
-      const dbOrg = await getOrCreateOrganization(orgId, userId);
-      const repo = await Repository.findOne({
-        _id: new mongoose.Types.ObjectId(repoId),
-        orgId: dbOrg._id,
-      });
-      if (repo) targetRepoId = repo._id as mongoose.Types.ObjectId;
+      const authRes = await verifyRepoAccess(repoId, userId, orgId);
+      if (authRes.authorized && authRes.repo) {
+        targetRepoId = authRes.repo._id as mongoose.Types.ObjectId;
+      }
     }
 
     if (!targetRepoId) {

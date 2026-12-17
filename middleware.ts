@@ -13,7 +13,18 @@ const isProtectedRoute = createRouteMatcher([
 
 export default clerkMiddleware(async (auth, req) => {
   if (isProtectedRoute(req)) {
-    await auth.protect();
+    // For API routes, return a JSON 401 instead of redirecting to the HTML sign-in page
+    if (req.nextUrl.pathname.startsWith("/api")) {
+      const authObj = await auth();
+      if (!authObj.userId) {
+        return new Response(JSON.stringify({ error: "Unauthorized. Please log in." }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+    } else {
+      await auth.protect();
+    }
   }
 });
 

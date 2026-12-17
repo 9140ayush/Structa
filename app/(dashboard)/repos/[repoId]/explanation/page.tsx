@@ -42,6 +42,7 @@ import {
   Link2,
   Info,
 } from "lucide-react";
+import { safeFetchJson } from "@/lib/api-client";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -384,11 +385,11 @@ export default function ExplanationPage({ params }: ExplPageProps) {
     setIsSyncing(true);
     setError(null);
     try {
-      const res = await fetch(`/api/repos/${repoId}/sync`, { method: "POST" });
-      const json = await res.json();
+      const res = await safeFetchJson(`/api/repos/${repoId}/sync`, { method: "POST" });
       if (!res.ok) {
-        throw new Error(json.error || "Failed to trigger synchronization.");
+        throw new Error(res.error || "Failed to trigger synchronization.");
       }
+      window.dispatchEvent(new CustomEvent("structa:repo-synced", { detail: { repoId } }));
       // Poll status until ready
       pollStatusUntilFinished();
     } catch (err: unknown) {
@@ -436,6 +437,18 @@ export default function ExplanationPage({ params }: ExplPageProps) {
       isMounted = false;
     };
   }, [repoId, mode, fetchStatus, generate, pollStatusUntilFinished]);
+
+  // Listen for sync completion event from layout shell
+  useEffect(() => {
+    const onSynced = (e: Event) => {
+      const customEvent = e as CustomEvent<{ repoId?: string }>;
+      if (!customEvent.detail?.repoId || customEvent.detail.repoId === repoId) {
+        void fetchStatus();
+      }
+    };
+    window.addEventListener("structa:repo-synced", onSynced);
+    return () => window.removeEventListener("structa:repo-synced", onSynced);
+  }, [repoId, fetchStatus]);
 
   // Filter modules for navigation (computed directly in render for React 19 Compiler)
   const modulesList = status?.modules ?? [];
@@ -744,9 +757,7 @@ export default function ExplanationPage({ params }: ExplPageProps) {
                       {mode === "beginner" ? "Beginner Mode" : "Technical Architecture Mode"}
                     </span>
                     <span>·</span>
-                    <span>
-                      {cachedInfo?.cached ? "Cached" : "Freshly Generated"}
-                    </span>
+                    <span>{cachedInfo?.cached ? "Cached" : "Freshly Generated"}</span>
                     {cachedInfo?.generatedAt && (
                       <>
                         <span>·</span>

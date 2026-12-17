@@ -17,6 +17,7 @@ export interface RepoCardData {
   isPrivate: boolean;
   healthScore: number;
   lastSyncedAt?: string;
+  syncStatus?: "not_synced" | "queued" | "syncing" | "completed" | "failed";
 }
 
 interface RepoCardProps {
@@ -119,7 +120,14 @@ export function RepoCard({ repo, onSync }: RepoCardProps) {
         {/* Footer */}
         <div className="mt-5 flex items-center justify-between border-t border-border pt-4">
           <span className="font-mono text-xs text-muted-foreground">
-            {lastSynced ? (
+            {repo.syncStatus === "syncing" || isSyncing ? (
+              <span className="text-accent flex items-center gap-1.5">
+                <RefreshCw className="h-3 w-3 animate-spin" />
+                Syncing analysis…
+              </span>
+            ) : repo.syncStatus === "failed" ? (
+              <span className="text-danger">Sync failed</span>
+            ) : lastSynced ? (
               <>Last synced {lastSynced}</>
             ) : (
               <span className="text-warning">Never synced</span>
@@ -129,15 +137,23 @@ export function RepoCard({ repo, onSync }: RepoCardProps) {
           {onSync && (
             <button
               onClick={handleSync}
-              disabled={isSyncing}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border
-                         bg-secondary px-2.5 py-1 font-mono text-xs text-foreground
-                         transition-colors hover:border-accent/40 hover:bg-secondary/70
-                         disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={isSyncing || repo.syncStatus === "syncing"}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs
+                         transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                           repo.syncStatus === "failed"
+                             ? "border-danger/30 bg-danger/10 text-danger hover:bg-danger/20"
+                             : "border-border bg-secondary text-foreground hover:border-accent/40 hover:bg-secondary/70"
+                         }`}
               aria-label={`Sync ${repo.name}`}
             >
-              <RefreshCw className={`h-3 w-3 ${isSyncing ? "animate-spin" : ""}`} />
-              {isSyncing ? "Syncing…" : "Sync"}
+              <RefreshCw
+                className={`h-3 w-3 ${isSyncing || repo.syncStatus === "syncing" ? "animate-spin" : ""}`}
+              />
+              {isSyncing || repo.syncStatus === "syncing"
+                ? "Syncing…"
+                : repo.syncStatus === "failed"
+                  ? "Retry"
+                  : "Sync"}
             </button>
           )}
         </div>

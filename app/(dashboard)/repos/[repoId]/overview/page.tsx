@@ -10,7 +10,7 @@
  * No new AI calls, no new parsing pipelines.
  */
 
-import React, { useState, use, useEffect } from "react";
+import React, { useState, use, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import {
@@ -29,7 +29,9 @@ import {
   Globe,
   Link2,
   Workflow,
+  RefreshCw,
 } from "lucide-react";
+import { safeFetchJson } from "@/lib/api-client";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -247,21 +249,54 @@ function MetricCard({
 
 export default function OverviewPage({ params }: OverviewPageProps) {
   const { repoId } = use(params);
-  const [intel, setIntel] = useState<IntelligencePayload | null>(null);
+  const [intel, setIntel] = useState<(IntelligencePayload & { syncStatus?: string }) | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    const res = await safeFetchJson<IntelligencePayload & { syncStatus?: string }>(
+      `/api/repos/${repoId}/intelligence`,
+    );
+    if (!res.ok || !res.data) {
+      setError(res.error || "Failed to load repository intelligence.");
+    } else {
+      setIntel(res.data);
+      setError(null);
+    }
+    setIsLoading(false);
+    setIsSyncing(false);
+  }, [repoId]);
+
+  const handleManualSync = async () => {
+    setIsSyncing(true);
+    setError(null);
+    const res = await safeFetchJson(`/api/repos/${repoId}/sync`, { method: "POST" });
+    if (!res.ok) {
+      setError(res.error || "Sync failed.");
+      setIsSyncing(false);
+    } else {
+      window.dispatchEvent(new CustomEvent("structa:repo-synced", { detail: { repoId } }));
+      void loadData();
+    }
+  };
 
   useEffect(() => {
     setIsLoading(true);
-    fetch(`/api/repos/${repoId}/intelligence`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.error) setError(data.error);
-        else setIntel(data);
-      })
-      .catch(() => setError("Failed to load repository intelligence."))
-      .finally(() => setIsLoading(false));
-  }, [repoId]);
+    void loadData();
+  }, [loadData]);
+
+  // Listen for sync completion event from layout shell
+  useEffect(() => {
+    const onSynced = (e: Event) => {
+      const customEvent = e as CustomEvent<{ repoId?: string }>;
+      if (!customEvent.detail?.repoId || customEvent.detail.repoId === repoId) {
+        void loadData();
+      }
+    };
+    window.addEventListener("structa:repo-synced", onSynced);
+    return () => window.removeEventListener("structa:repo-synced", onSynced);
+  }, [repoId, loadData]);
 
   if (isLoading) {
     return (
@@ -347,9 +382,28 @@ export default function OverviewPage({ params }: OverviewPageProps) {
         </motion.div>
 
         {/* -------------------------------------------------------------- */}
-        {/* Not-synced banner                                               */}
+        {/* Not-synced / Syncing banner                                    */}
         {/* -------------------------------------------------------------- */}
-        {notSynced && (
+        {notSynced && intel.syncStatus === "syncing" && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="p-4 rounded-xl border border-accent/30 bg-accent/5 flex items-center gap-3"
+          >
+            <Loader2 className="w-5 h-5 text-accent animate-spin shrink-0" />
+            <div>
+              <p className="font-mono text-sm font-semibold text-accent">
+                Synchronization in progress…
+              </p>
+              <p className="font-mono text-xs text-muted-foreground">
+                Analyzing repository structure, AST hierarchy, and dependencies. Metrics will appear
+                shortly.
+              </p>
+            </div>
+          </motion.div>
+        )}
+
+        {notSynced && intel.syncStatus !== "syncing" && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -361,15 +415,17 @@ export default function OverviewPage({ params }: OverviewPageProps) {
                 Repository not yet synced
               </p>
               <p className="font-mono text-xs text-muted-foreground">
-                Open the 3D Graph and click Sync to analyze this repository.
+                Click Sync to analyze this repository and generate dependency intelligence.
               </p>
             </div>
-            <Link
-              href={`/repos/${repoId}/graph`}
-              className="ml-auto flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-warning text-background font-mono text-xs font-bold hover:bg-warning/90 transition-colors shrink-0"
+            <button
+              onClick={handleManualSync}
+              disabled={isSyncing}
+              className="ml-auto flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-warning text-background font-mono text-xs font-bold hover:bg-warning/90 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
             >
-              Sync Now <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`} />
+              <span>{isSyncing ? "Syncing…" : "Sync Now"}</span>
+            </button>
           </motion.div>
         )}
 
