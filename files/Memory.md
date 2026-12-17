@@ -31,7 +31,9 @@ This file is the single source of truth for **where things stand** — never for
 - [/] **Phase 13 — Dual-Theme UI Overhaul (Dark default + Light option)**:
   - [x] Task 13.0: Audit, Proposal & Design Alignment (Approved)
   - [x] Task 13.1: Theme Foundation & Zero-FOUC Architecture (`structa-theme` cookie, `app/globals.css` dual tokens, blocking head script, Clerk token mapping, `ThemeProvider`, `useTheme`, `ThemeToggle`, `ThemeSegmentedControl`, `Toaster`)
-  - [x] Task 13.2: Marketing Site & Pricing Redesign (`Hero` with centered layout & SVG product mockup frame, `TechCredibilityStrip`, `ProblemSolutionTabs`, `PlatformRadialDiagram`, `GradientBand` with 4 glass cards, `AlternatingFeatures`, `RepositorySearch`, `PricingTeaser`, `app/pricing/page.tsx`, `FinalCTA`, `Footer` with `ThemeToggle`)
+  - [x] Task 13.2: Marketing Site & Pricing Redesign (superseded by Task 13.2-R)
+  - [x] Task 13.2-R: Marketing Site Rebuild (`Structa 2027` landing + `/pricing` in `app/(marketing)/`, new structural dirs `components/marketing/` and `public/demo/`)
+  - [x] **Rollback Note (2026-12-17)**: The Gemini unification / Markdown chat rendering / typography commits (`eae3be0`, `43321dc`) were rolled back on `2026-12-17` to restore `0c4b0c1` OpenAI-primary AI & chat behavior; the `Structa 2027` marketing landing page (`6e207f8`) and sync/404 fixes (`bd6315a`, `85d5bdb`) were preserved cleanly. Pre-rollback backups exist on `backup/landing-eae3be0` (branch), `backup-landing-eae3be0` (tag), `backup/landing-2027-6e207f8` (local branch), and `../Structa-landing-backup/`.
   - [ ] Task 13.3: App Shell, Settings, Explorer Chrome
   - [ ] Task 13.4: Repository Intelligence Views (13 Views scoped)
   - [ ] Task 13.5: QA, Documentation & Release Prep (`v1.3.0`)
